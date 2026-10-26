@@ -1,0 +1,22 @@
+# Sensitive/course dataset: never push to GitHub
+/data/**
+!/data/.gitkeep
+# Environment, cached checkpoints, generated results
+.venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+/models/**
+!/models/.gitkeep
+/outputs/**
+!/outputs/.gitkeep
+.env
+.env.*
+kaggle.json
+access_token
+*.pem
+# Local IDE/system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
