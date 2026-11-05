@@ -1,0 +1,2 @@
+# Bash scripts keep LF line endings: with CRLF, run_all.sh fails after a Windows checkout.
+*.sh text eol=lf
