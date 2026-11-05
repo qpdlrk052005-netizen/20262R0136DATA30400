@@ -10,3 +10,4 @@ jupyterlab
 ipykernel
 kaggle
 sentence-transformers
+lightgbm
