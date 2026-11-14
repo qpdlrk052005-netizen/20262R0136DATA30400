@@ -4,7 +4,8 @@ Candidates are the top items by Reciprocal Rank Fusion of the retrievers in --li
 a query whose gold item was not retrieved simply cannot be answered, in training as well as at test time.
 
 Every feature comes from an unsupervised score or from a cross-fitted model (step 2), so features of training
-queries behave like features of test queries.
+queries behave like features of test queries. --era adds the review dates of the query against the era of each
+candidate predicted from its text (step 2c, cross-fitted by item).
 
 Usage:
   python scripts/step3_features.py --name best --lists bm25 bm25_review tfidf_word tfidf_char dense_best     --weights 2 1 1 0.5 3 --dense_run dense_best --embeddings minilm mpnet
@@ -34,6 +35,7 @@ PER_QUERY = ('bm25_title', 'bm25_total', 'bm25_item_z', 'tfidf_word', 'tfidf_cha
              'lsa_similarity', 'category_agreement', 'review_mean_score', 'review_max_score', 'title_coverage')
 ITEM = ('description_missing', 'log_title_length', 'log_document_length', 'item_hubness')
 EMBEDDING_SCORES = ('similarity', 'title_similarity', 'review_max', 'review_mean')
+ERA = ('era_gap', 'era_signed', 'era_before', 'era_item', 'review_span')   # --era, from step 2c
 
 
 def score_names(embeddings):
@@ -44,10 +46,19 @@ def per_query_names(embeddings):
     return list(PER_QUERY) + [f'{e}_{s}' for e in embeddings for s in ('similarity', 'title_similarity', 'review_max')]
 
 
-def feature_names(lists, embeddings):
+def feature_names(lists, embeddings, era=False):
     return (score_names(embeddings) + [f'{n}_query_z' for n in per_query_names(embeddings)]
-            + [f'log_rank_{n}' for n in lists] + list(ITEM))
+            + [f'log_rank_{n}' for n in lists] + list(ITEM) + (list(ERA) if era else []))
 
+
+def era_features(cand, review_years, era_items):
+    """[n, candidates, 5] in the order of ERA: review dates of each query against the predicted era of each candidate.
+    review_years [n, 5] are the query's own review years; era_items comes from item text only (step 2c)."""
+    median = review_years.median(dim=1).values[:, None]
+    first = review_years.min(dim=1).values[:, None]
+    era = era_items[cand]
+    span = (review_years.max(dim=1).values[:, None] - first).expand_as(era)
+    return torch.stack([(median - era).abs(), median - era, (era - first).clamp(min=0), era, span], dim=2)
 
 
 def row_normalized(matrix):
@@ -83,8 +94,12 @@ class Hub:
 
 
 class Builder:
-    def __init__(self, lists, weights, n_candidates, n_train, svd_dim, dense_run, embeddings):
+    def __init__(self, lists, weights, n_candidates, n_train, svd_dim, dense_run, embeddings, era=False):
         self.lists, self.weights, self.n_candidates, self.n_train = lists, weights, n_candidates, n_train
+        self.era = era
+        if era:
+            self.era_items = torch.from_numpy(np.load(CACHE_DIR / 'era_items.npy')).to(DEVICE)
+            self.review_years = torch.from_numpy(np.load(CACHE_DIR / 'era_queries.npy')).to(DEVICE)
         self.embedding_names = embeddings
         self.embeddings = {e: (torch.from_numpy(np.load(CACHE_DIR / f'emb_{e}_items.npy')).to(DEVICE),
                                torch.from_numpy(np.load(CACHE_DIR / f'emb_{e}_titles.npy')).to(DEVICE),
@@ -223,6 +238,9 @@ class Builder:
         columns += [torch.log(take(rank)) for rank in ranks]
         features = torch.stack(columns, dim=2)
         features = torch.cat([features, self.item[cand]], dim=2)
+        if self.era:
+            years = self.review_years[torch.as_tensor(q_rows, device=DEVICE)]
+            features = torch.cat([features, era_features(cand, years, self.era_items)], dim=2)
         return cand.cpu().numpy().astype(np.int32), features.cpu().numpy()
 
 
@@ -235,6 +253,7 @@ def main():
     parser.add_argument('--svd_dim', type=int, default=256)
     parser.add_argument('--dense_run', default='dense', help='cached bi-encoder of step 2')
     parser.add_argument('--embeddings', nargs='*', default=[], help='frozen encoders of encode_text.py')
+    parser.add_argument('--era', action='store_true', help='add review-date features (needs step 2c)')
     parser.add_argument('--seed', type=int, default=42)
     args = parser.parse_args()
     seed_everything(args.seed)
@@ -243,8 +262,8 @@ def main():
     n_train, folds, gold = int(meta['n_train']), meta['folds'], meta['gold']
     n_queries = len(meta['query_ids'])
     builder = Builder(args.lists, args.weights or [1.0] * len(args.lists), args.candidates, n_train, args.svd_dim,
-                      args.dense_run, args.embeddings)
-    names = feature_names(args.lists, args.embeddings)
+                      args.dense_run, args.embeddings, args.era)
+    names = feature_names(args.lists, args.embeddings, args.era)
     features = np.lib.format.open_memmap(CACHE_DIR / f'feat_{args.name}.npy', mode='w+', dtype=np.float32,
                                          shape=(n_queries, args.candidates, len(names)))
     candidates = np.zeros((n_queries, args.candidates), dtype=np.int32)
