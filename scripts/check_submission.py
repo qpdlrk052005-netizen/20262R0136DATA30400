@@ -1,6 +1,6 @@
 """Checks a Kaggle submission file against the task rules without using the code that wrote it.
 
-Usage: python scripts/check_submission.py outputs/final_submission.csv [more files]
+Usage: python scripts/check_submission.py outputs/2025150422_final.csv [more files]
 """
 import csv
 import sys

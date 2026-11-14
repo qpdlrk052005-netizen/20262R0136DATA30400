@@ -1,5 +1,5 @@
 """Step 1. Lexical retrieval (lecture 9): plain BM25, field-weighted BM25, word and character TF-IDF.
-Writes the first two submissions: tfidf_submission.csv (baseline) and bm25_submission.csv.
+Writes tfidf_submission.csv (baseline) and bm25_submission.csv.
 
 Reads the raw data once and caches numeric matrices in outputs/cache, so that later steps never touch review text.
 BM25 settings are tuned on training queries only; fold 0 (the validation set) is not used for tuning.
