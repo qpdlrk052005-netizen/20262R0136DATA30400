@@ -12,42 +12,63 @@ For each test instance (five reviews of one product) this repository ranks the f
    bash run_all.sh                 # or: bash run_all.sh /path/to/python
    ```
 
-Every model is trained from the raw files, so no intermediate file or checkpoint has to be downloaded. `run_all.sh` deletes `outputs/cache` first, which makes each run start from scratch. Validation metrics are appended to `outputs/results.jsonl`, and `environment-freeze.txt` lists the exact package versions.
+Every model is trained from the raw files, so no intermediate file or checkpoint has to be downloaded; the only download is the pretrained weights listed under "Pretrained models". `run_all.sh` deletes `outputs/cache` first, which makes each run start from scratch. Validation metrics are appended to `outputs/results.jsonl`, and `environment-freeze.txt` lists the exact package versions.
 
-A full run took 37 minutes on an RTX 3050 Laptop GPU (4 GB) with 16 GB of RAM and needs about 10 GB of disk for `outputs/cache`. The pipeline was run with CUDA; the CPU fallback has not been run end to end and will be much slower.
+`run_all.sh` ran end to end on an AWS SageMaker ml.g6.2xlarge instance (NVIDIA L4, 24 GB): the embeddings and steps 1 to 6 take about 30 minutes there. The ELECTRA cross-encoders of step 7 need the 24 GB GPU. On folds 1 to 4 with validation scoring, the 64-token model took 65 minutes and the 256-token model 71 minutes. Retraining the 256-token model on all 20,000 queries and scoring the test queries took about 2 hours, including the blend and matching that followed. Steps 2c and 7c run on the CPU in about a minute. Steps 1 to 6 were developed on an RTX 3050 Laptop GPU (4 GB). `outputs/cache` needs about 9 GB of disk. The CPU fallback has not been run end to end and will be much slower.
 
 | Output in `outputs/` | Method | Produced by |
 | --- | --- | --- |
 | `tfidf_submission.csv` | Word TF-IDF baseline | `scripts/step1_lexical.py` |
 | `bm25_submission.csv` | Field-weighted BM25 | `scripts/step1_lexical.py` |
-| `dense_submission.csv` | Dense retrieval: SVD + self-trained bi-encoder | `scripts/step2_dense.py` |
-| `pairwise_submission.csv` | BM25 + dense candidates, pair-wise learning to rank | `scripts/step4_rerank.py` |
-| `network_submission.csv` | All retrievers and features, list-wise neural reranker | `scripts/step4_rerank.py` |
-| `lightgbm_submission.csv` | All retrievers and features, LightGBM LambdaMART | `scripts/step5_lightgbm.py` |
-| `final_submission.csv` | Final model: blend of the two rerankers above | `scripts/step6_ensemble.py` |
+| `dense_best_submission.csv` | Dense retrieval: SVD and frozen mpnet embeddings + self-trained bi-encoder | `scripts/step2_dense.py` |
+| `network_best_submission.csv` | All retrievers and features, list-wise neural reranker | `scripts/step4_rerank.py` |
+| `lightgbm_best_submission.csv` | All retrievers and features, LightGBM LambdaMART | `scripts/step5_lightgbm.py` |
+| `blend_best_submission.csv` | Blend of the two rerankers above | `scripts/step6_ensemble.py` |
+| `cross_electra_64_submission.csv` | That blend with a fine-tuned ELECTRA cross-encoder (64 tokens per review, 128 of item text) | `scripts/step7_cross_encoder.py` |
+| `cross_electra_i256_submission.csv` | The same with a second ELECTRA cross-encoder (48 tokens per review, 256 of item text) | `scripts/step7_cross_encoder.py` |
+| `cross_ens_electra_i256_submission.csv` | The blend with both cross-encoders | `scripts/step7b_cross_ensemble.py` |
+| `era_ens_electra_i256_submission.csv` | That blend with the era prior: review dates against the predicted era of each item | `scripts/step7c_era_prior.py` |
+| `2025150422_final.csv` | **Final model:** the file above after matching (Kaggle 0.79504) | `scripts/step8_matching.py` |
 
-Kaggle expects the name `studentID_final.csv`. Rename the file you upload, or pass `--output studentID_final.csv` to `step6_ensemble.py`. `run_all.sh` ends with `scripts/check_submission.py`, which checks the header, row order, 10 distinct IDs per row and catalog membership of every file.
+The final file already has the name Kaggle expects, `studentID_final.csv`. `run_all.sh` ends with `scripts/check_submission.py`, which checks the header, row order, 10 distinct IDs per row and catalog membership of every file.
 
 ### Pipeline
 
 1. **Lexical retrieval** (`step1_lexical.py`). HTML tags, video markers and URLs are removed, and model numbers such as `RG-1400` are kept as joined tokens. Scores all 50,000 items exactly with plain BM25, field-weighted BM25, BM25 per review, word TF-IDF and character n-gram TF-IDF.
-2. **Dense retrieval** (`step2_dense.py`). TF-IDF is reduced by truncated SVD, and two small towers are trained from scratch with a contrastive loss over in-batch and BM25 hard negatives. Two softmax classifiers predict the category of reviews and of items.
-3. **Candidates and features** (`step3_features.py`). Retriever lists are merged by Reciprocal Rank Fusion, then each query-item pair gets lexical, dense, per-review, exact-match, category, rank and item features, including hubness corrections computed from all reviews without labels.
-4. **Neural reranking** (`step4_rerank.py`). A small network over the candidates. The second submission uses BM25 and dense features with the pair-wise loss `-log sigma(s(q, d+) - s(q, d-))`; the ensemble member uses all features with the list-wise softmax loss.
+2. **Dense retrieval** (`step2_dense.py`). TF-IDF is reduced by truncated SVD and joined with frozen mpnet embeddings, and two small towers are trained from scratch with a contrastive loss over in-batch and BM25 hard negatives. Two softmax classifiers predict the category of reviews and of items. `step2c_item_era.py` predicts the era of each item, the median year of its reviews, from its text alone with a ridge regression on per-field TF-IDF, trained on the gold items of the training queries (mean error 1.76 years, against 2.41 for a constant).
+3. **Candidates and features** (`step3_features.py`). Retriever lists are merged by Reciprocal Rank Fusion, then each query-item pair gets lexical, dense, embedding, per-review, exact-match, category, rank and item features, including hubness corrections computed from all reviews without labels. With `--era`, which `run_all.sh` uses, each pair also gets the dates of the query's reviews against the era of the item from step 2c (gap, signed gap, how far the era lies after the first review, the era itself, and the span of the review dates).
+4. **Neural reranking** (`step4_rerank.py`). A small network over all features of the candidates, trained with the list-wise softmax loss. `--loss pair` switches to the pair-wise loss `-log sigma(s(q, d+) - s(q, d-))`, and `--cross_fit` also scores every training query with a model that never saw it, which step 8 uses to measure matching.
 5. **LambdaMART reranking** (`step5_lightgbm.py`). Selected by Recall@10 on the validation fold, then retrained on all training queries.
-6. **Final ensemble** (`step6_ensemble.py`). Reranker scores are standardized within each query and blended with a weight chosen on the validation fold.
+6. **Ensemble** (`step6_ensemble.py`). Reranker scores are standardized within each query and blended with a weight chosen on the validation fold.
+7. **Cross-encoder** (`step7_cross_encoder.py`). Reviews and item text go through one transformer together, so review words can attend to item words. Two cross-encoders start from `cross-encoder/ms-marco-electra-base`: one reads the first 64 tokens of each of the five reviews and 128 tokens of item text, the other 48 tokens per review and 256 of item text. Each is fine-tuned for 2 epochs with the list-wise loss on the gold item and 7 hard negatives and rescores the top 50 candidates. `step7b_cross_ensemble.py` blends both with the previous stage, with weights chosen on the validation fold. Validation R@10 before matching, with the same settings otherwise: MiniLM-L6 0.7300 (48 tokens per review) and 0.7278 (64 tokens), MiniLM-L12 0.7375, ELECTRA-base 0.7412 (64 tokens per review), 0.7485 (256 tokens of item text) and 0.7490 for the blend of both. Rescoring the top 100 instead of 50 gave 0.7450, a third epoch 0.7440, and a second seed of the 64-token model 0.7455, so a single run varies by about 0.004 with the seed. **Era prior** (`step7c_era_prior.py`): every model so far reads only text, but each query also carries the dates of its reviews, and the reviews of one item lie close in time (median gap of half a year between the first two and the last three reviews of a training query). On the top 50, the standardized scores lose `w * |median review year - item era|`, with `w` chosen on the validation fold. This raised validation R@10 from 0.7490 to 0.7612, and Kaggle after matching from 0.78114 to 0.79504; on the MiniLM-L6 model alone the same step gave 0.7335 to 0.7472 on fold 0 and 0.756 to 0.76956 on Kaggle. Options for experiments, not used by `run_all.sh`: `--per_review` reads each review separately with the same model and pools the five results, and `--checkpoint` reuses another run's model (for example to rescore the top 100).
+8. **Matching** (`step8_matching.py`). All training queries have different gold items, so a query that fits an item very well makes that item a worse answer for the others. Sum-product belief propagation on the query-item graph applies this to the top 50 items of each query. Gold labels are not used, and only the temperature is fitted, on the validation fold.
 
 ### Validation protocol
 
-The 20,000 training queries are split into 5 folds with seed 42, and fold 0 (4,000 queries) is the validation set. BM25, the bi-encoder and the reranking network were tuned on the other folds. Fold 0 selects the LightGBM settings, the number of trees and epochs, and the blend weight, so validation scores of the rerankers are slightly optimistic and Kaggle is the reference. Models that learn from labels are cross-fitted: encoder and classifier `f` are trained without fold `f`, and only they score the queries of fold `f`. Features of training queries therefore behave like features of test queries, and rerankers do not learn to trust an overfitted score. Gold items are never added to candidate lists.
+The 20,000 training queries are split into 5 folds with seed 42, and fold 0 (4,000 queries) is the validation set. BM25, the bi-encoder and the reranking network were tuned on the other folds. Fold 0 selects the LightGBM settings, the number of trees and epochs, the blend weights, the RRF list weights, the cross-encoder model and weight, the era weight, and the matching temperature, and the reranking network keeps the weights of its best epoch on fold 0. Fold 0 is therefore a development set: its scores are slightly optimistic and Kaggle is the reference (so far every Kaggle score has been at or above the fold 0 estimate). Models that learn from labels are cross-fitted: encoder and classifier `f` are trained without fold `f`, and only they score the queries of fold `f`. Features of training queries therefore behave like features of test queries, and rerankers do not learn to trust an overfitted score. The item era model is cross-fitted by item instead: the catalog is split into 5 groups, and each group's era comes from a model trained only on the gold items outside it. No item's era comes from a model that saw that item, so the era cannot tell training gold items apart (their share among wrong top 10 items stayed at 0.36, as in the shortlist). Gold items are never added to candidate lists; the cross-encoder adds them to its training groups only.
+
+Fold 0 has 4,000 queries against 19,858 in the test set, so it understates the gain of matching. `step8_matching.py --simulate` therefore also matches all 20,000 training queries with cross-fitted scores of step 4, and labels only measure the result.
 
 ### Project rules
 
-- **Data:** only the provided files are read, including the unlabeled reviews in `test_queries.json`, which the project allows. Nothing is downloaded at run time.
-- **Pretrained models:** none. All weights are learned here from the provided training pairs; LightGBM is used only as a training algorithm.
+- **Data:** only the provided files are read, including the unlabeled reviews in `test_queries.json`, which the project allows. `run_all.sh` downloads only the model weights listed under "Pretrained models".
+- **Pretrained models:** only the three listed under "Pretrained models". All other weights are learned here from the provided training pairs, and LightGBM is used only as a training algorithm.
 - **LLM APIs:** none. No review text leaves the machine, and no script prints review text.
 - **Catalog:** predictions rank all 50,000 items. `step6_ensemble.py --exclude_train_items` is an opt-in experiment and is not part of the default run.
+- **Joint ranking:** step 8 ranks the test queries together, so the result for one query depends on the model scores of the others. No label is used and no item is removed. `era_ens_electra_i256_submission.csv` is the same model without this step.
 - **Randomness:** Python, NumPy and PyTorch seeds are fixed in `scripts/set_seed.py`, and LightGBM runs in deterministic mode with a fixed thread count. GPU floating-point summation can still move near-tied ranks slightly between machines.
+
+### Pretrained models
+
+`run_all.sh` runs these locally, at the exact commits below. Review text never leaves the machine; the only network traffic is downloading the weights.
+
+| Model | Commit | Use | Training data on the model card |
+| --- | --- | --- | --- |
+| `sentence-transformers/all-mpnet-base-v2` | `e8c3b32` | Frozen embeddings for the towers and reranker features | 31 listed datasets such as Reddit comments, S2ORC, Stack Exchange and MS MARCO; none is Amazon data |
+| `sentence-transformers/all-MiniLM-L6-v2` | `1110a24` | Frozen embeddings for reranker features | The same 31 datasets |
+| `cross-encoder/ms-marco-electra-base` | `8b93017` | Starting point of the cross-encoder of step 7 | MS MARCO passage ranking |
+
+The project forbids models fine-tuned on Amazon product data, so each card was read at these commits, and none of the three mentions Amazon. The cross-encoders compared in step 7, `cross-encoder/ms-marco-MiniLM-L6-v2` (`233902d`) and `cross-encoder/ms-marco-MiniLM-L12-v2` (`7b02352`), have the same MS MARCO card. Models whose cards fail this check were left out: the `multi-qa-*` family lists Amazon-QA, and the cards of `bge`, `e5` and `gte` do not give enough detail about their training data to verify it.
 
 ## Setup notes
 
