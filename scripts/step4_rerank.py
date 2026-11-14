@@ -8,9 +8,7 @@ are hard negatives by construction, and the gold item is only a positive when re
 
 The number of epochs is selected by Recall@10 on fold 0; the models are then retrained on all training queries.
 
-Usage:
-  python scripts/step4_rerank.py --name search --loss pair --run_name pairwise                 # second submission
-  python scripts/step4_rerank.py --name ensemble --loss list --all_features --run_name network # final ensemble member
+Usage: python scripts/step4_rerank.py --name best --loss list --all_features --run_name network_best --cross_fit
 """
 import argparse
 import copy
@@ -20,7 +18,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from common import CACHE_DIR, OUTPUT_DIR, TOP_K, log_result, recall_curve, write_submission
+from common import CACHE_DIR, N_FOLDS, OUTPUT_DIR, TOP_K, log_result, recall_curve, write_submission
 from lexical import DEVICE
 from set_seed import seed_everything
 from step6_ensemble import ranked_rows, standardized
@@ -82,9 +80,9 @@ def train_scorer(x, labels, args, seed, val=None, stop_epoch=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--name', default='search')
-    parser.add_argument('--run_name', default='pairwise')
-    parser.add_argument('--loss', default='pair', choices=['pair', 'list'])
+    parser.add_argument('--name', default='best')
+    parser.add_argument('--run_name', default='network_best')
+    parser.add_argument('--loss', default='list', choices=['pair', 'list'])
     parser.add_argument('--all_features', action='store_true', help='use every feature, not only BM25 and dense ones')
     parser.add_argument('--train_candidates', type=int, default=200)
     parser.add_argument('--hidden', type=int, default=256)
@@ -95,6 +93,7 @@ def main():
     parser.add_argument('--lr', type=float, default=1e-3)
     parser.add_argument('--weight_decay', type=float, default=1e-4)
     parser.add_argument('--seeds', type=int, default=3, help='average this many models')
+    parser.add_argument('--cross_fit', action='store_true', help='also score every training query with a model that never saw it')
     parser.add_argument('--seed', type=int, default=42)
     args = parser.parse_args()
     seed_everything(args.seed)
@@ -140,6 +139,16 @@ def main():
                                'loss': args.loss, 'features': len(columns), 'seeds': args.seeds, 'epochs': stop_epoch})
     np.save(CACHE_DIR / f'scores_{args.run_name}_val.npy', val_scores)
     del x, labels, x_val
+
+    if args.cross_fit:
+        out_of_fold = np.zeros((n_train, n_candidates), dtype=np.float32)
+        for f in range(N_FOLDS):
+            x, labels = training_set(np.flatnonzero(folds != f))
+            model = train_scorer(x, labels, args, args.seed + f, stop_epoch=stop_epoch)[0]
+            del x, labels
+            held_out = np.flatnonzero(folds == f)
+            out_of_fold[held_out] = predict(model, tensor(held_out, n_candidates))
+        np.save(CACHE_DIR / f'scores_{args.run_name}_oof.npy', out_of_fold)
 
     x, labels = training_set(np.arange(n_train))
     models = [train_scorer(x, labels, args, args.seed + i, stop_epoch=stop_epoch)[0] for i in range(args.seeds)]
