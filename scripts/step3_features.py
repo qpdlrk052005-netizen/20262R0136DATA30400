@@ -7,14 +7,14 @@ Every feature comes from an unsupervised score or from a cross-fitted model (ste
 queries behave like features of test queries.
 
 Usage:
-  python scripts/step3_features.py --name search --lists bm25 dense
-  python scripts/step3_features.py --name ensemble --lists bm25 bm25_review tfidf_word tfidf_char dense
+  python scripts/step3_features.py --name best --lists bm25 bm25_review tfidf_word tfidf_char dense_best     --weights 2 1 1 0.5 3 --dense_run dense_best --embeddings minilm mpnet
 """
 import argparse
 
 import numpy as np
 import scipy.sparse as sp
 import torch
+import torch.nn.functional as F
 
 from common import CACHE_DIR, N_FOLDS, log_result, recall_curve
 from lexical import (BM25_PARAMS, DEVICE, FIELDS, SparseScorer, WordTfidf, binary_tf, bm25_idf, bm25_matrix,
@@ -33,10 +33,21 @@ SCORES = ('bm25_title', 'bm25_store', 'bm25_features', 'bm25_description', 'bm25
 PER_QUERY = ('bm25_title', 'bm25_total', 'bm25_item_z', 'tfidf_word', 'tfidf_char', 'dense_similarity', 'dense_item_z',
              'lsa_similarity', 'category_agreement', 'review_mean_score', 'review_max_score', 'title_coverage')
 ITEM = ('description_missing', 'log_title_length', 'log_document_length', 'item_hubness')
+EMBEDDING_SCORES = ('similarity', 'title_similarity', 'review_max', 'review_mean')
 
 
-def feature_names(lists):
-    return (list(SCORES) + [f'{n}_query_z' for n in PER_QUERY] + [f'log_rank_{n}' for n in lists] + list(ITEM))
+def score_names(embeddings):
+    return list(SCORES) + [f'{e}_{s}' for e in embeddings for s in EMBEDDING_SCORES]
+
+
+def per_query_names(embeddings):
+    return list(PER_QUERY) + [f'{e}_{s}' for e in embeddings for s in ('similarity', 'title_similarity', 'review_max')]
+
+
+def feature_names(lists, embeddings):
+    return (score_names(embeddings) + [f'{n}_query_z' for n in per_query_names(embeddings)]
+            + [f'log_rank_{n}' for n in lists] + list(ITEM))
+
 
 
 def row_normalized(matrix):
@@ -72,8 +83,12 @@ class Hub:
 
 
 class Builder:
-    def __init__(self, lists, weights, n_candidates, n_train, svd_dim):
+    def __init__(self, lists, weights, n_candidates, n_train, svd_dim, dense_run, embeddings):
         self.lists, self.weights, self.n_candidates, self.n_train = lists, weights, n_candidates, n_train
+        self.embedding_names = embeddings
+        self.embeddings = {e: (torch.from_numpy(np.load(CACHE_DIR / f'emb_{e}_items.npy')).to(DEVICE),
+                               torch.from_numpy(np.load(CACHE_DIR / f'emb_{e}_titles.npy')).to(DEVICE),
+                               np.load(CACHE_DIR / f'emb_{e}_reviews.npy', mmap_mode='r')) for e in embeddings}
         doc = {f: sp.load_npz(CACHE_DIR / f'doc_{f}.npz') for f in FIELDS}
         q_review = sp.load_npz(CACHE_DIR / 'q_review.npz')
         q_concat = sum_reviews(q_review)
@@ -110,9 +125,9 @@ class Builder:
         lsa = np.load(CACHE_DIR / f'lsa_{svd_dim}.npz')
         self.lsa_items = torch.from_numpy(lsa['items']).to(DEVICE)
         self.lsa_queries = torch.from_numpy(lsa['queries']).to(DEVICE)
-        self.dense_items = torch.from_numpy(np.load(CACHE_DIR / 'dense_items.npy')).to(DEVICE)
-        self.dense_train = np.load(CACHE_DIR / 'dense_train.npy')
-        self.dense_test = np.load(CACHE_DIR / 'dense_test.npy')
+        self.dense_items = torch.from_numpy(np.load(CACHE_DIR / f'{dense_run}_items.npy')).to(DEVICE)
+        self.dense_train = np.load(CACHE_DIR / f'{dense_run}_train.npy')
+        self.dense_test = np.load(CACHE_DIR / f'{dense_run}_test.npy')
         self.cat_items = torch.from_numpy(np.load(CACHE_DIR / 'cat_items.npy')).to(DEVICE).float()
         self.cat_train = np.load(CACHE_DIR / 'cat_train.npy')
         self.cat_test = np.load(CACHE_DIR / 'cat_test.npy')
@@ -191,8 +206,18 @@ class Builder:
         col['dense_reverse_rank'] = sum(rank for _, rank in corrected) / len(h_q)
         col['category_agreement'] = sum(take(c @ self.cat_items[f].T) for c, f in zip(c_q, encoders)) / len(c_q)
 
-        columns = [col[name] for name in SCORES]
-        for name in PER_QUERY:
+        review_rows = (q_rows[:, None] * 5 + np.arange(5)).ravel()
+        for name, (items, titles, reviews) in self.embeddings.items():
+            r = torch.from_numpy(np.asarray(reviews[review_rows])).to(DEVICE)
+            per_review = (r @ items.T).view(n, 5, -1).gather(2, expanded).float()
+            col[f'{name}_review_max'] = per_review.max(dim=1).values
+            col[f'{name}_review_mean'] = per_review.mean(dim=1)
+            mean_query = F.normalize(r.view(n, 5, -1).float().mean(dim=1), dim=-1).half()
+            col[f'{name}_similarity'] = take(mean_query @ items.T).float()
+            col[f'{name}_title_similarity'] = take(mean_query @ titles.T).float()
+
+        columns = [col[name] for name in score_names(self.embedding_names)]
+        for name in per_query_names(self.embedding_names):
             x = col[name]
             columns.append((x - x.mean(dim=1, keepdim=True)) / (x.std(dim=1, keepdim=True) + 1e-6))
         columns += [torch.log(take(rank)) for rank in ranks]
@@ -208,6 +233,8 @@ def main():
     parser.add_argument('--weights', nargs='+', type=float, help='RRF weight per list; 1 for all lists by default')
     parser.add_argument('--candidates', type=int, default=500)
     parser.add_argument('--svd_dim', type=int, default=256)
+    parser.add_argument('--dense_run', default='dense', help='cached bi-encoder of step 2')
+    parser.add_argument('--embeddings', nargs='*', default=[], help='frozen encoders of encode_text.py')
     parser.add_argument('--seed', type=int, default=42)
     args = parser.parse_args()
     seed_everything(args.seed)
@@ -215,8 +242,9 @@ def main():
     meta = np.load(CACHE_DIR / 'meta.npz')
     n_train, folds, gold = int(meta['n_train']), meta['folds'], meta['gold']
     n_queries = len(meta['query_ids'])
-    builder = Builder(args.lists, args.weights or [1.0] * len(args.lists), args.candidates, n_train, args.svd_dim)
-    names = feature_names(args.lists)
+    builder = Builder(args.lists, args.weights or [1.0] * len(args.lists), args.candidates, n_train, args.svd_dim,
+                      args.dense_run, args.embeddings)
+    names = feature_names(args.lists, args.embeddings)
     features = np.lib.format.open_memmap(CACHE_DIR / f'feat_{args.name}.npy', mode='w+', dtype=np.float32,
                                          shape=(n_queries, args.candidates, len(names)))
     candidates = np.zeros((n_queries, args.candidates), dtype=np.int32)

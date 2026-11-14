@@ -1,6 +1,7 @@
-"""Step 2. Dense retrieval without any external weights: TF-IDF -> truncated SVD -> self-trained bi-encoder.
+"""Step 2. Dense retrieval: TF-IDF -> truncated SVD -> self-trained bi-encoder, optionally with frozen embeddings.
 
-  z = SVD(TF-IDF(text)), fitted on the provided items and reviews only (no labels)
+  z = SVD(TF-IDF(text)), fitted on the provided items and reviews only (no labels). With --embeddings, z also holds
+  the frozen sentence embeddings of encode_text.py; without it no external weights are involved.
   h_q = normalize(f(z_q)), h_d = normalize(g(z_d)), trained from scratch on the 20,000 query-item pairs with
   list-wise contrastive loss over in-batch and BM25 hard negatives (lecture 10).
 
@@ -14,7 +15,7 @@ situation as a test query. Otherwise the rerankers of steps 4-5 would learn to t
 The classifiers are cross-fitted the same way. Fold 0 is the validation set. Test queries use the average over the
 five encoders.
 
-Usage: python scripts/step2_dense.py
+Usage: python scripts/step2_dense.py --embeddings mpnet --epochs 30 --run_name dense_best
 """
 import argparse
 
@@ -60,6 +61,16 @@ def lsa_inputs(dim, seed):
     z = F.normalize(u[:, :dim] * s[:dim], dim=1).cpu().numpy()
     items, queries = z[:items.shape[0]], z[items.shape[0]:]
     np.savez(path, items=items, queries=queries)
+    return items, queries
+
+
+def embedding_inputs(names):
+    """Frozen sentence embeddings (encode_text.py): items, and the mean of the five reviews of each query."""
+    items, queries = [], []
+    for name in names:
+        items.append(np.load(CACHE_DIR / f'emb_{name}_items.npy').astype(np.float32))
+        reviews = np.load(CACHE_DIR / f'emb_{name}_reviews.npy').astype(np.float32)
+        queries.append(normalize(reviews.reshape(-1, 5, reviews.shape[1]).mean(axis=1)))
     return items, queries
 
 
@@ -153,6 +164,8 @@ def top_dense(h_q, h_items, k=TOP, chunk=2048):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--svd_dim', type=int, default=256)
+    parser.add_argument('--embeddings', nargs='*', default=[], help='frozen encoders to add to the SVD input')
+    parser.add_argument('--run_name', default='dense')
     parser.add_argument('--hidden', type=int, default=1024)
     parser.add_argument('--out_dim', type=int, default=256)
     parser.add_argument('--dropout', type=float, default=0.1)
@@ -171,6 +184,9 @@ def parse_args(argv=None):
 def load_inputs(args):
     meta = np.load(CACHE_DIR / 'meta.npz')
     z_items, z_queries = lsa_inputs(args.svd_dim, args.seed)
+    extra_items, extra_queries = embedding_inputs(args.embeddings)
+    z_items = np.concatenate([z_items] + extra_items, axis=1)
+    z_queries = np.concatenate([z_queries] + extra_queries, axis=1)
     args.n_categories = len(meta['taxonomy'])
     n_train = int(meta['n_train'])
     return {'meta': meta, 'n_train': n_train, 'folds': meta['folds'], 'gold_np': meta['gold'],
@@ -223,18 +239,18 @@ def main():
                                          'item_top1': round(float((cat_items[f][gold[held_out]].argmax(1) == truth).mean()), 4)})
 
     val = np.flatnonzero(folds == 0)
-    log_result('dense', recall_curve(top[val], gold[val]))
+    log_result(args.run_name, recall_curve(top[val], gold[val]))
     top[n_train:] = top_dense(q_test, h_items)
-    np.save(CACHE_DIR / 'top_dense.npy', top)
-    np.save(CACHE_DIR / 'dense_train.npy', q_train)
-    np.save(CACHE_DIR / 'dense_test.npy', torch.stack(q_test).cpu().numpy())
-    np.save(CACHE_DIR / 'dense_items.npy', torch.stack(h_items).cpu().numpy())
+    np.save(CACHE_DIR / f'top_{args.run_name}.npy', top)
+    np.save(CACHE_DIR / f'{args.run_name}_train.npy', q_train)
+    np.save(CACHE_DIR / f'{args.run_name}_test.npy', torch.stack(q_test).cpu().numpy())
+    np.save(CACHE_DIR / f'{args.run_name}_items.npy', torch.stack(h_items).cpu().numpy())
     np.save(CACHE_DIR / 'cat_train.npy', cat_train)
     np.save(CACHE_DIR / 'cat_test.npy', cat_test)
     np.save(CACHE_DIR / 'cat_items.npy', cat_items)
 
     catalog_ids = data['meta']['catalog_ids']
-    write_submission(OUTPUT_DIR / 'dense_submission.csv', data['meta']['query_ids'][n_train:].tolist(),
+    write_submission(OUTPUT_DIR / f'{args.run_name}_submission.csv', data['meta']['query_ids'][n_train:].tolist(),
                      catalog_ids[top[n_train:, :10]].tolist(), catalog_ids.tolist())
 
 

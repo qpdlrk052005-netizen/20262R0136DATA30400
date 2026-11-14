@@ -1,12 +1,12 @@
-"""Step 5 (third submission). LightGBM LambdaMART reranking over all retrievers and engineered features.
+"""Step 5. LightGBM LambdaMART reranking over all retrievers and engineered features.
 
 LightGBM is only a training algorithm here: every tree is learned from the provided training pairs, so no external
 weights are involved. Models are selected by Recall@10 on fold 0, not by the NDCG that LambdaMART optimizes, and the
 chosen setting is then retrained on all 20,000 training queries for the test predictions.
 
 Usage:
-  python scripts/step5_lightgbm.py
-  python scripts/step5_lightgbm.py --drop dense category --no_final --run_name no_dense    # feature-group ablation
+  python scripts/step5_lightgbm.py --name best --run_name lightgbm_best
+  python scripts/step5_lightgbm.py --name best --drop dense category --no_final --run_name no_dense    # feature-group ablation
 """
 import argparse
 import json
@@ -26,6 +26,7 @@ GROUPS = {
     'review': ('review_',),
     'exact': ('brand_match', 'title_coverage', 'model_number', 'title_model_number', 'number_overlap'),
     'hub': ('bm25_item_z', 'bm25_reverse_rank', 'dense_item_z', 'dense_reverse_rank', 'item_hubness'),
+    'embedding': ('minilm_', 'mpnet_'),
     'rank': ('log_rank_', 'rrf_score'),
     'item': ('description_missing', 'log_title_length', 'log_document_length', 'item_hubness'),
 }
@@ -55,8 +56,8 @@ def predict(booster, features, rows, columns, start=0, count=None, chunk=2000):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--name', default='ensemble')
-    parser.add_argument('--run_name', default='lightgbm')
+    parser.add_argument('--name', default='best')
+    parser.add_argument('--run_name', default='lightgbm_best')
     parser.add_argument('--train_candidates', type=int, default=500)
     parser.add_argument('--trees', type=int, default=500)
     parser.add_argument('--step', type=int, default=100, help='evaluate Recall@10 every this many trees')
