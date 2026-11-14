@@ -1,11 +1,10 @@
-"""Step 6 (final submission). Blends the reranker scores with a weight chosen by Recall@10 on the validation fold.
+"""Step 6. Blends the reranker scores with a weight chosen by Recall@10 on the validation fold.
 
 Scores are standardized within each query first, because the two models use different scales.
 
 Usage:
-  python scripts/step6_ensemble.py
-  python scripts/step6_ensemble.py --output 2026xxxxxx_final.csv
-  python scripts/step6_ensemble.py --exclude_train_items --output excluded.csv     # opt-in experiment
+  python scripts/step6_ensemble.py --name best --models lightgbm_best network_best --run_name blend_best
+  python scripts/step6_ensemble.py --name best --models lightgbm_best network_best --exclude_train_items --output excluded.csv  # opt-in experiment
 """
 import argparse
 
@@ -30,12 +29,13 @@ def drop_excluded(ranked, excluded):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--name', default='ensemble')
-    parser.add_argument('--models', nargs=2, default=['lightgbm', 'network'])
+    parser.add_argument('--name', default='best')
+    parser.add_argument('--models', nargs=2, default=['lightgbm_best', 'network_best'])
+    parser.add_argument('--run_name', default='blend_best')
     parser.add_argument('--exclude_train_items', action='store_true',
                         help='never predict items that are gold for a training query; off by default because the '
                              'task asks for items from the full catalog')
-    parser.add_argument('--output', default='final_submission.csv')
+    parser.add_argument('--output', default='blend_best_submission.csv')
     args = parser.parse_args()
 
     meta = np.load(CACHE_DIR / 'meta.npz')
@@ -51,12 +51,16 @@ def main():
         if recall > best_recall:
             best_recall, best_weight = recall, float(weight)
 
-    ranked = ranked_rows((1 - best_weight) * first + best_weight * second, candidates[val])
-    log_result('final', {**recall_curve(ranked, gold[val], ks=(1, 5, 10, 50, 100)), 'weight': round(best_weight, 1),
-                         'R@10_excluding_train_items': recall_curve(drop_excluded(ranked, gold[folds != 0]), gold[val], ks=(10,))['R@10']})
+    blended = (1 - best_weight) * first + best_weight * second
+    np.save(CACHE_DIR / f'scores_{args.run_name}_val.npy', blended)
+    ranked = ranked_rows(blended, candidates[val])
+    log_result(args.run_name, {**recall_curve(ranked, gold[val], ks=(1, 5, 10, 50, 100)), 'weight': round(best_weight, 1),
+                               'R@10_excluding_train_items': recall_curve(drop_excluded(ranked, gold[folds != 0]), gold[val], ks=(10,))['R@10']})
 
     first, second = (standardized(np.load(CACHE_DIR / f'scores_{m}_test.npy')) for m in args.models)
-    ranked = ranked_rows((1 - best_weight) * first + best_weight * second, candidates[n_train:])
+    blended = (1 - best_weight) * first + best_weight * second
+    np.save(CACHE_DIR / f'scores_{args.run_name}_test.npy', blended)
+    ranked = ranked_rows(blended, candidates[n_train:])
     ranked = drop_excluded(ranked, gold) if args.exclude_train_items else ranked[:, :TOP_K]
     catalog_ids = meta['catalog_ids']
     write_submission(OUTPUT_DIR / args.output, meta['query_ids'][n_train:].tolist(), catalog_ids[ranked].tolist(),
