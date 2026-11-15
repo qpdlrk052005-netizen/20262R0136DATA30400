@@ -29,7 +29,7 @@ def main():
     parser.add_argument('--name', required=True)
     parser.add_argument('--max_length', type=int, default=256)
     parser.add_argument('--batch_size', type=int, default=128)
-    parser.add_argument('--parts', nargs='+', default=['items', 'titles', 'reviews'])
+    parser.add_argument('--parts', nargs='+', default=['items', 'titles', 'reviews'], help='also: llm')
     parser.add_argument('--data_dir', default=str(DEFAULT_DATA_DIR))
     parser.add_argument('--seed', type=int, default=42)
     args = parser.parse_args()
@@ -53,6 +53,9 @@ def main():
             encode([item_text(it) for it in catalog], 'items')
         if 'titles' in args.parts:
             encode([clean_text(it.get('title')) for it in catalog], 'titles')
+        if 'llm' in args.parts:                      # optional: generated item text of llm_expand.py (step 1b)
+            from step1b_llm_field import llm_texts, load_expansions
+            encode([t[0] for t in llm_texts(catalog, load_expansions())], 'llm')
         del catalog
         if 'reviews' in args.parts:
             encode([clean_text(r.get('text')) for q in train + test for r in q['reviews']], 'reviews')

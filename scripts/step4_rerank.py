@@ -24,7 +24,8 @@ from set_seed import seed_everything
 from step6_ensemble import ranked_rows, standardized
 
 SEARCH_FEATURES = ('bm25_', 'dense_', 'rrf_score', 'log_rank_')
-LOG_SCALED = ('bm25_title', 'bm25_store', 'bm25_features', 'bm25_description', 'bm25_total', 'review_', 'model_number',
+LOG_SCALED = ('bm25_title', 'bm25_store', 'bm25_features', 'bm25_description', 'bm25_total', 'bm25_llm', 'review_',
+              'model_number',
               'title_model', 'number_')
 
 

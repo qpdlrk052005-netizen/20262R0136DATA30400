@@ -5,7 +5,9 @@ a query whose gold item was not retrieved simply cannot be answered, in training
 
 Every feature comes from an unsupervised score or from a cross-fitted model (step 2), so features of training
 queries behave like features of test queries. --era adds the review dates of the query against the era of each
-candidate predicted from its text (step 2c, cross-fitted by item).
+candidate predicted from its text (step 2c, cross-fitted by item). --llm adds matches between the reviews and the item
+text that GPT-4o mini wrote from the catalog metadata (llm_expand.py, step 1b): what the item is, what it is used with,
+buyer words, and its role (standalone, accessory, part, consumable).
 
 Usage:
   python scripts/step3_features.py --name best --lists bm25 bm25_review tfidf_word tfidf_char dense_best     --weights 2 1 1 0.5 3 --dense_run dense_best --embeddings minilm mpnet
@@ -36,6 +38,9 @@ PER_QUERY = ('bm25_title', 'bm25_total', 'bm25_item_z', 'tfidf_word', 'tfidf_cha
 ITEM = ('description_missing', 'log_title_length', 'log_document_length', 'item_hubness')
 EMBEDDING_SCORES = ('similarity', 'title_similarity', 'review_max', 'review_mean')
 ERA = ('era_gap', 'era_signed', 'era_before', 'era_item', 'review_span')   # --era, from step 2c
+LLM = ('bm25_llm', 'bm25_llm_review_max', 'llm_type_coverage', 'llm_for_coverage', 'llm_mpnet_similarity',
+       'llm_mpnet_review_max', 'bm25_llm_query_z', 'llm_type_coverage_query_z', 'llm_mpnet_similarity_query_z',
+       'role_standalone', 'role_accessory', 'role_part', 'role_consumable', 'llm_missing')   # --llm, from step 1b
 
 
 def score_names(embeddings):
@@ -46,9 +51,9 @@ def per_query_names(embeddings):
     return list(PER_QUERY) + [f'{e}_{s}' for e in embeddings for s in ('similarity', 'title_similarity', 'review_max')]
 
 
-def feature_names(lists, embeddings, era=False):
+def feature_names(lists, embeddings, era=False, llm=False):
     return (score_names(embeddings) + [f'{n}_query_z' for n in per_query_names(embeddings)]
-            + [f'log_rank_{n}' for n in lists] + list(ITEM) + (list(ERA) if era else []))
+            + [f'log_rank_{n}' for n in lists] + list(ITEM) + (list(ERA) if era else []) + (list(LLM) if llm else []))
 
 
 def era_features(cand, review_years, era_items):
@@ -94,9 +99,9 @@ class Hub:
 
 
 class Builder:
-    def __init__(self, lists, weights, n_candidates, n_train, svd_dim, dense_run, embeddings, era=False):
+    def __init__(self, lists, weights, n_candidates, n_train, svd_dim, dense_run, embeddings, era=False, llm=False):
         self.lists, self.weights, self.n_candidates, self.n_train = lists, weights, n_candidates, n_train
-        self.era = era
+        self.era, self.llm = era, llm
         if era:
             self.era_items = torch.from_numpy(np.load(CACHE_DIR / 'era_items.npy')).to(DEVICE)
             self.review_years = torch.from_numpy(np.load(CACHE_DIR / 'era_queries.npy')).to(DEVICE)
@@ -136,6 +141,16 @@ class Builder:
         self.code = SparseScorer((title_features @ code @ idf).tocsr())
         self.title_code = SparseScorer((title @ code @ idf).tocsr())
         self.number = SparseScorer((title_features @ number).tocsr())
+        if llm:
+            llm_doc = {f: sp.load_npz(CACHE_DIR / f'doc_{f}.npz') for f in ('llm', 'llm_type', 'llm_for')}
+            llm_idf = sp.diags(bm25_idf(all_fields + llm_doc['llm']))
+            self.llm_bm25 = SparseScorer(bm25_matrix(llm_doc['llm']))
+            self.llm_type = SparseScorer(row_normalized(binary_tf(llm_doc['llm_type']) @ llm_idf))
+            self.llm_for = SparseScorer(row_normalized(binary_tf(llm_doc['llm_for']) @ llm_idf))
+            role = np.load(CACHE_DIR / 'llm_role.npy')
+            self.llm_item = torch.tensor(np.concatenate([role, (role.sum(axis=1, keepdims=True) == 0)], axis=1),
+                                         dtype=torch.float32, device=DEVICE)
+            self.llm_emb = torch.from_numpy(np.load(CACHE_DIR / 'emb_mpnet_llm.npy')).to(DEVICE)
 
         lsa = np.load(CACHE_DIR / f'lsa_{svd_dim}.npz')
         self.lsa_items = torch.from_numpy(lsa['items']).to(DEVICE)
@@ -231,6 +246,19 @@ class Builder:
             col[f'{name}_similarity'] = take(mean_query @ items.T).float()
             col[f'{name}_title_similarity'] = take(mean_query @ titles.T).float()
 
+        if self.llm:
+            col['bm25_llm'] = take(self.llm_bm25(q))
+            col['bm25_llm_review_max'] = self.llm_bm25(each).view(n, 5, -1).gather(2, expanded).max(dim=1).values
+            col['llm_type_coverage'] = take(self.llm_type(binary))
+            col['llm_for_coverage'] = take(self.llm_for(binary))
+            r = torch.from_numpy(np.asarray(self.embeddings['mpnet'][2][review_rows])).to(DEVICE)
+            col['llm_mpnet_review_max'] = (r @ self.llm_emb.T).view(n, 5, -1).gather(2, expanded).float().max(dim=1).values
+            mean_query = F.normalize(r.view(n, 5, -1).float().mean(dim=1), dim=-1).half()
+            col['llm_mpnet_similarity'] = take(mean_query @ self.llm_emb.T).float()
+            for name in ('bm25_llm', 'llm_type_coverage', 'llm_mpnet_similarity'):
+                x = col[name]
+                col[f'{name}_query_z'] = (x - x.mean(dim=1, keepdim=True)) / (x.std(dim=1, keepdim=True) + 1e-6)
+
         columns = [col[name] for name in score_names(self.embedding_names)]
         for name in per_query_names(self.embedding_names):
             x = col[name]
@@ -241,6 +269,8 @@ class Builder:
         if self.era:
             years = self.review_years[torch.as_tensor(q_rows, device=DEVICE)]
             features = torch.cat([features, era_features(cand, years, self.era_items)], dim=2)
+        if self.llm:
+            features = torch.cat([features, torch.stack([col[name] for name in LLM[:9]], dim=2), self.llm_item[cand]], dim=2)
         return cand.cpu().numpy().astype(np.int32), features.cpu().numpy()
 
 
@@ -254,6 +284,8 @@ def main():
     parser.add_argument('--dense_run', default='dense', help='cached bi-encoder of step 2')
     parser.add_argument('--embeddings', nargs='*', default=[], help='frozen encoders of encode_text.py')
     parser.add_argument('--era', action='store_true', help='add review-date features (needs step 2c)')
+    parser.add_argument('--llm', action='store_true', help='add features of the generated item text (needs step 1b '
+                        'and encode_text.py --parts llm for mpnet)')
     parser.add_argument('--seed', type=int, default=42)
     args = parser.parse_args()
     seed_everything(args.seed)
@@ -262,8 +294,8 @@ def main():
     n_train, folds, gold = int(meta['n_train']), meta['folds'], meta['gold']
     n_queries = len(meta['query_ids'])
     builder = Builder(args.lists, args.weights or [1.0] * len(args.lists), args.candidates, n_train, args.svd_dim,
-                      args.dense_run, args.embeddings, args.era)
-    names = feature_names(args.lists, args.embeddings, args.era)
+                      args.dense_run, args.embeddings, args.era, args.llm)
+    names = feature_names(args.lists, args.embeddings, args.era, args.llm)
     features = np.lib.format.open_memmap(CACHE_DIR / f'feat_{args.name}.npy', mode='w+', dtype=np.float32,
                                          shape=(n_queries, args.candidates, len(names)))
     candidates = np.zeros((n_queries, args.candidates), dtype=np.int32)
