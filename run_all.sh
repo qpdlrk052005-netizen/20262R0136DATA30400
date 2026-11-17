@@ -17,6 +17,7 @@ fi
 MPNET=e8c3b32edf5434bc2275fc9bab85f82640a19130
 MINILM=1110a243fdf4706b3f48f1d95db1a4f5529b4d41
 ELECTRA=8b9301757513f8a695920c334c3a9f365ebeb357
+MINILM_CE=233902d25c440f23af6f7d6e94d2946bac0bee0a
 
 rm -rf outputs/cache
 
@@ -35,12 +36,15 @@ rm -rf outputs/cache
   --revision "$ELECTRA" --review_tokens 64 --run_name cross_electra_64 --retrain_all --output cross_electra_64_submission.csv
 "$PYTHON" scripts/step7_cross_encoder.py --name best --base blend_best --model cross-encoder/ms-marco-electra-base \
   --revision "$ELECTRA" --review_tokens 48 --item_tokens 256 --run_name cross_electra_i256 --retrain_all --output cross_electra_i256_submission.csv
+"$PYTHON" scripts/step7_cross_encoder.py --name best --base blend_best --model cross-encoder/ms-marco-MiniLM-L6-v2 \
+  --revision "$MINILM_CE" --review_tokens 128 --per_review mlp --run_name cross_pr_mlp_l6_128 --retrain_all \
+  --output cross_pr_mlp_l6_128_submission.csv                                               # each review read on its own
 "$PYTHON" scripts/step7b_cross_ensemble.py --name best --base blend_best --runs cross_electra_64 cross_electra_i256 \
-  --run_name cross_ens_electra_i256 --output cross_ens_electra_i256_submission.csv
-"$PYTHON" scripts/step7c_era_prior.py --name best --scores cross_ens_electra_i256 --run_name era_ens_electra_i256 \
-  --output era_ens_electra_i256_submission.csv                                              # review dates vs item era
-"$PYTHON" scripts/step7d_date_memory.py --name best --scores era_ens_electra_i256 --model hgb \
-  --run_name memory_ens_electra_i256 --output memory_ens_electra_i256_submission.csv        # training reviews of training gold items
-"$PYTHON" scripts/step8_matching.py --name best --scores memory_ens_electra_i256 --simulate network_best --output 2025150422_final.csv
+  cross_pr_mlp_l6_128 --run_name cross_ens_electra_pr128 --output cross_ens_electra_pr128_submission.csv
+"$PYTHON" scripts/step7c_era_prior.py --name best --scores cross_ens_electra_pr128 --run_name era_ens_electra_pr128 \
+  --output era_ens_electra_pr128_submission.csv                                             # review dates vs item era
+"$PYTHON" scripts/step7d_date_memory.py --name best --scores era_ens_electra_pr128 --model hgb \
+  --run_name memory_ens_electra_pr128 --output memory_ens_electra_pr128_submission.csv      # training reviews of training gold items
+"$PYTHON" scripts/step8_matching.py --name best --scores memory_ens_electra_pr128 --simulate network_best --output 2025150422_final.csv
 
 "$PYTHON" scripts/check_submission.py outputs/*_submission.csv outputs/2025150422_final.csv
