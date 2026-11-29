@@ -309,6 +309,11 @@ def main():
                         help='read each review separately and combine the five scores this way')
     parser.add_argument('--head_lr', type=float, default=1e-3, help='learning rate of the --per_review attn/mlp head')
     parser.add_argument('--retrain_all', action='store_true', help='retrain on all queries before scoring the test set')
+    parser.add_argument('--pseudo', help='self-training: outputs/cache/<name>.npz with test query rows and catalog rows, '
+                                         'added to the training queries as if they were gold labels')
+    parser.add_argument('--pseudo_keep_val_items', action='store_true',
+                        help='keep pseudo labels whose item is a fold 0 gold item (left out by default, so that fold 0 '
+                             'measures what the extra queries teach about other items)')
     parser.add_argument('--output', default='cross_electra_64_submission.csv')
     parser.add_argument('--data_dir', default=str(DEFAULT_DATA_DIR))
     parser.add_argument('--seed', type=int, default=42)
@@ -336,6 +341,19 @@ def main():
     rows = np.flatnonzero(folds != 0)
     if args.train_queries:
         rows = np.random.default_rng(args.seed).choice(rows, args.train_queries, replace=False)
+    labels, pseudo_rows = gold, np.zeros(0, dtype=np.int64)
+    if args.pseudo:
+        if args.decoys:
+            parser.error('--decoys works only with training queries, not with --pseudo')
+        pseudo = np.load(CACHE_DIR / f'{args.pseudo}.npz')
+        labels = np.full(len(candidates), -1, dtype=np.int64)
+        labels[:n_train] = gold
+        labels[pseudo['rows']] = pseudo['items']
+        pseudo_rows = pseudo['rows']                                    # all of them for --retrain_all
+        keep = np.ones(len(pseudo_rows), bool) if args.pseudo_keep_val_items else ~np.isin(pseudo['items'], gold[val])
+        rows = np.concatenate([rows, pseudo_rows[keep]])
+        print(f'self-training: {keep.sum()} of {len(pseudo_rows)} pseudo-labelled test queries added for validation',
+              flush=True)
     if DEVICE == 'cuda':
         torch.cuda.reset_peak_memory_stats()
     model = new_model()
@@ -344,7 +362,7 @@ def main():
         model.load_state_dict(torch.load(CACHE_DIR / f'{source}.pt', map_location=DEVICE))
     else:
         start = time.time()
-        train(model, pairs, rows, gold, candidates, args, decoys)
+        train(model, pairs, rows, labels, candidates, args, decoys)
         train_minutes = round((time.time() - start) / 60, 1)
         torch.save(model.state_dict(), CACHE_DIR / f'{args.run_name}.pt')
 
@@ -378,6 +396,7 @@ def main():
                                'review_tokens': args.review_tokens, 'item_tokens': args.item_tokens,
                                'per_review': args.per_review, 'negatives': args.negatives, 'lr': args.lr, 'seed': args.seed,
                                'checkpoint': source, 'train_minutes': train_minutes, 'val_score_seconds': score_seconds,
+                               'pseudo': args.pseudo, 'pseudo_queries': len(rows) - int(np.sum(rows < n_train)),
                                'max_gpu_gb': round(torch.cuda.max_memory_allocated() / 1e9, 2) if DEVICE == 'cuda' else None,
                                'alone': recall_curve(ranked_rows(cross_top, shortlist), gold[val], ks=(10,))['R@10']})
     if args.no_test:
@@ -393,7 +412,7 @@ def main():
             model.load_state_dict(torch.load(saved, map_location=DEVICE))
             print(f'loaded {saved.name} instead of retraining', flush=True)
         else:
-            train(model, pairs, np.arange(n_train), gold, candidates, args, decoys)
+            train(model, pairs, np.concatenate([np.arange(n_train), pseudo_rows]), labels, candidates, args, decoys)
             torch.save(model.state_dict(), CACHE_DIR / f'{args.run_name}_all.pt')
     test_rows = np.arange(n_train, len(candidates))
     base = np.load(CACHE_DIR / f'scores_{args.base}_test.npy')
