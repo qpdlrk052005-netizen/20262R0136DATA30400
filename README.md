@@ -1,6 +1,6 @@
 # DATA304 2026 Fall final project: Which Product Are These Reviews About?
 
-For each test instance (five reviews of one product) this repository ranks the full 50,000-item catalog and submits the 10 most likely product IDs. The metric is Recall@10. `final_project.pdf` is the authoritative project rulebook.
+For each test instance (five reviews of one product) this repository ranks the full 50,000-item catalog and submits the 10 most likely product IDs. The metric is Recall@10. `final_project.pdf` is the authoritative project rulebook. The final report is `report/DATA304_Moon_Sungwoo_report.pdf`.
 
 ## Reproducing the results
 
