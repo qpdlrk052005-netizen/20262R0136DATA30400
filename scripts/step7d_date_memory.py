@@ -45,12 +45,14 @@ CHANNELS = {'year': ('median', 'mean', 'pair', 'kde'), 'helpful': ('median', 'me
 
 
 def review_metadata(data_dir):
-    """[queries, 5] per channel, training queries first: review year, log(1 + helpful votes), rating, verified flag."""
-    rows = [[(r['timestamp'], r['helpful_vote'], r['rating'], float(bool(r['verified_purchase']))) for r in q['reviews']]
+    """[queries, 5] per channel, training queries first: review year, log(1 + helpful votes), rating, verified flag,
+    and log(1 + words) of the review (only its length is used, never its words)."""
+    rows = [[(r['timestamp'], r['helpful_vote'], r['rating'], float(bool(r['verified_purchase'])),
+              len((r.get('text') or '').split())) for r in q['reviews']]
             for name in ('train_gold.json', 'test_queries.json') for q in load_json(f'{data_dir}/{name}')]
     m = np.array(rows, dtype=np.float64)
     return {'year': m[..., 0] / 1000 / 86400 / 365.25 + 1970, 'helpful': np.log1p(m[..., 1]), 'rating': m[..., 2],
-            'verified': m[..., 3]}
+            'verified': m[..., 3], 'length': np.log1p(m[..., 4])}
 
 
 def distances(query, memory):
@@ -74,6 +76,36 @@ def memory_features(meta, query_rows, query_cols, memory_rows, memory_cols):
     return np.stack(out, -1)
 
 
+def extra_features(meta, query_rows, query_cols, memory_rows, memory_cols):
+    """--features v2: seven more [n, m] features. Review length (the four distances above), the gap between the sample
+    standard deviations of the review years, and the agreement of order between two channels over all query x memory
+    review pairs: mean sign((T_i - T_j)(H_i - H_j)) for year and helpful votes (older reviews collect more votes) and
+    the same for verified flag and length. None of them is a minimum or a range, so their scale depends little on how
+    many reviews each side has."""
+    def take(channel):
+        values = meta[channel]
+        return (np.take_along_axis(values[query_rows], query_cols, axis=1)[:, None, :],
+                np.take_along_axis(values[memory_rows], memory_cols, axis=2))
+    out = []
+    query, memory = take('length')
+    d = distances(query, memory)
+    out += [d['median'], d['mean'], d['pair'], d['kde']]
+    query, memory = take('year')
+    out.append(np.abs(query.std(-1, ddof=1) - memory.std(-1, ddof=1)))
+    for a, b in (('year', 'helpful'), ('verified', 'length')):
+        (qa, ma), (qb, mb) = take(a), take(b)
+        out.append(np.sign((qa[..., :, None] - ma[..., None, :]) * (qb[..., :, None] - mb[..., None, :])).mean((-2, -1)))
+    return out
+
+
+def features(kind, meta, query_rows, query_cols, memory_rows, memory_cols):
+    base = memory_features(meta, query_rows, query_cols, memory_rows, memory_cols)
+    if kind == 'base':
+        return base
+    extra = [np.broadcast_to(e, base.shape[:2]) for e in extra_features(meta, query_rows, query_cols, memory_rows, memory_cols)]
+    return np.concatenate([base, np.stack(extra, -1)], -1)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--name', default='best')
@@ -86,6 +118,15 @@ def main():
     parser.add_argument('--no_test', action='store_true')
     parser.add_argument('--output')
     parser.add_argument('--data_dir', default=str(DEFAULT_DATA_DIR))
+    parser.add_argument('--features', default='base', choices=('base', 'v2'), help='--model hgb: memory features')
+    parser.add_argument('--test_scale', type=float,
+                        help='--model hgb: scale a on the test set (default: the a of the simulation). The simulation gives the '
+                             'memory two reviews against three, the test set five against five, so it can be trusted more')
+    parser.add_argument('--category_prior', type=float, default=0.0,
+                        help='--model hgb: add this times log(category_rate / n) to candidates with training reviews, n being '
+                             'the number of training gold items in the category of the candidate')
+    parser.add_argument('--category_rate', type=float, default=40.0,
+                        help='test queries per category (19,858 test queries over 500 categories, about 40)')
     args = parser.parse_args()
 
     meta = np.load(CACHE_DIR / 'meta.npz')
@@ -141,8 +182,8 @@ def main():
             rng = np.random.default_rng(split)
             perm = np.argsort(rng.random((len(val), 5)), axis=1)
             keep2 = np.argsort(rng.random((n_train, 5)), axis=1)[:, :2]   # two reviews of every other memory item
-            gold_f = memory_features(reviews, val, perm[:, 2:], val[:, None], perm[:, None, :2])[:, 0]
-            other_f = memory_features(reviews, val, perm[:, 2:], own, keep2[own])
+            gold_f = features(args.features, reviews, val, perm[:, 2:], val[:, None], perm[:, None, :2])[:, 0]
+            other_f = features(args.features, reviews, val, perm[:, 2:], own, keep2[own])
             draws.append((gold_f, other_f))
 
         def fit(rows):
@@ -175,11 +216,16 @@ def main():
         all_rows = np.arange(len(val))
         model = fit(all_rows)
         a, q = tune(model, all_rows)
-        settings = {'scale': a, 'quantile': q}
+        settings = {'scale': a, 'quantile': q, 'features': args.features, 'test_scale': args.test_scale,
+                    'category_prior': args.category_prior}
+        paths = [x['category_path'] for x in load_json(f'{args.data_dir}/train_gold.json')]
+        size = {c: paths.count(c) for c in set(paths)}
+        log_ratio = np.log(args.category_rate / np.array([size[c] for c in paths], dtype=float))   # per training query
         five = np.tile(np.arange(5), (len(val), 1))                 # fold 0 as it is: five reviews on both sides
-        f = memory_features(reviews, val, five, own, np.broadcast_to(five[:, None], own.shape + (5,)))
+        f = features(args.features, reviews, val, five, own, np.broadcast_to(five[:, None], own.shape + (5,)))
         lo = model.decision_function(f.reshape(-1, f.shape[-1])).reshape(own.shape)
-        adjusted = z + np.where(others, a * (lo - np.quantile(lo[others], q)), 0.0)
+        adjusted = (z + np.where(others, a * (lo - np.quantile(lo[others], q)), 0.0)
+                    + args.category_prior * np.where(others, log_ratio[own], 0.0))
 
     base = recall(z)
     np.save(CACHE_DIR / f'scores_{args.run_name}_val.npy', spread(adjusted, order, candidates.shape[1]))
@@ -203,10 +249,11 @@ def main():
         for start in range(0, len(test), 2000):
             part = slice(start, start + 2000)
             five = np.tile(np.arange(5), (len(test[part]), 1))
-            f = memory_features(reviews, test[part], five, own[part], np.broadcast_to(five[:, None], own[part].shape + (5,)))
+            f = features(args.features, reviews, test[part], five, own[part], np.broadcast_to(five[:, None], own[part].shape + (5,)))
             score[part] = model.decision_function(f.reshape(-1, f.shape[-1])).reshape(own[part].shape)
         b = np.quantile(score[has], q)
-        adjusted = z + np.where(has, a * (score - b), 0.0)
+        a_test = args.test_scale if args.test_scale is not None else a
+        adjusted = z + a_test * np.where(has, score - b, 0.0) + args.category_prior * np.where(has, log_ratio[own], 0.0)
         first = ranked_rows(z, items)[:, 0]
         print(f'memory score, median: fold 0 simulation gold {np.median(model.decision_function(draws[0][0][has_gold])):.2f}, '
               f'fold 0 other memory items (5 vs 5) {np.median(lo[others]):.2f}; test memory items ranked first before this step '

@@ -43,8 +43,10 @@ rm -rf outputs/cache
   cross_pr_mlp_l6_128 --run_name cross_ens_electra_pr128 --output cross_ens_electra_pr128_submission.csv
 "$PYTHON" scripts/step7c_era_prior.py --name best --scores cross_ens_electra_pr128 --run_name era_ens_electra_pr128 \
   --output era_ens_electra_pr128_submission.csv                                             # review dates vs item era
-"$PYTHON" scripts/step7d_date_memory.py --name best --scores era_ens_electra_pr128 --model hgb \
+"$PYTHON" scripts/step7d_date_memory.py --name best --scores era_ens_electra_pr128 --model hgb --features v2 \
+  --test_scale 1.5 --category_prior 1.0 \
   --run_name memory_ens_electra_pr128 --output memory_ens_electra_pr128_submission.csv      # training reviews of training gold items
-"$PYTHON" scripts/step8_matching.py --name best --scores memory_ens_electra_pr128 --simulate network_best --output 2025150422_final.csv
+"$PYTHON" scripts/step8_matching.py --name best --scores memory_ens_electra_pr128 --simulate network_best --temperature 0.85 \
+  --output 2025150422_final.csv
 
 "$PYTHON" scripts/check_submission.py outputs/*_submission.csv outputs/2025150422_final.csv

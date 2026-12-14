@@ -69,6 +69,8 @@ def main():
     parser.add_argument('--rounds', type=int, default=32)
     parser.add_argument('--simulate', help='run with cross-fitted scores from step 4, to measure the test-like gain')
     parser.add_argument('--output', default='2025150422_final.csv')
+    parser.add_argument('--temperature', type=float,
+                        help='use this temperature instead of fitting it on fold 0 (the fitted value matches the fold 0 scores, which can be less spread than the test scores)')
     args = parser.parse_args()
 
     meta = np.load(CACHE_DIR / 'meta.npz')
@@ -82,7 +84,7 @@ def main():
 
     val = np.flatnonzero(folds == 0)
     scores, items = shortlist(np.load(CACHE_DIR / f'scores_{args.scores}_val.npy'), candidates[val], args.top_k)
-    tau = temperature(scores, items, gold[val])
+    tau = args.temperature if args.temperature else temperature(scores, items, gold[val])
     metrics = {'temperature': round(tau, 3), 'top_k': args.top_k, 'rounds': args.rounds, 'fold0_before': recall(scores, items, val),
                'fold0_after': recall(matched(scores, items, n_items, tau, args.rounds), items, val)}
     if args.simulate:
